@@ -1,4 +1,6 @@
-const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/$/, '');
+import { REQUEST_TIMEOUT_MS, errorMessage, normalizeApiUrl } from './errors';
+
+const API_URL = normalizeApiUrl(import.meta.env.VITE_API_URL || 'http://localhost:5000');
 const TOKEN_KEY = 'token';
 
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
@@ -13,7 +15,7 @@ export const setUnauthorizedHandler = (handler) => {
   onUnauthorized = handler;
 };
 
-async function request(path, { method = 'GET', body, signal } = {}) {
+async function request(action, path, { method = 'GET', body, signal } = {}) {
   const headers = {};
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -21,41 +23,63 @@ async function request(path, { method = 'GET', body, signal } = {}) {
   const isForm = body instanceof FormData;
   if (body && !isForm) headers['Content-Type'] = 'application/json';
 
+  // One controller covers both the timeout and the caller cancelling.
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel);
+
   let response;
+  let data = null;
   try {
     response = await fetch(`${API_URL}/api${path}`, {
       method,
       headers,
-      signal,
+      signal: controller.signal,
       body: body && !isForm ? JSON.stringify(body) : body,
     });
+    if (response.status !== 204) data = await response.json().catch(() => null);
   } catch (error) {
-    if (error.name === 'AbortError') throw error;
-    throw new Error('Cannot reach the server. Check your connection and try again.');
+    if (signal?.aborted) throw error;
+    throw new Error(
+      timedOut
+        ? `Could not ${action}: the server took too long. It may be waking up, so try again in a minute.`
+        : `Could not ${action}: cannot reach the server. Check your internet connection and try again.`
+    );
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
   }
 
-  const data = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
     // An expired session on a protected call signs the user out.
     if (response.status === 401 && token) onUnauthorized();
-    throw new Error(data?.message || 'Request failed');
+    throw new Error(errorMessage(action, response.status, data?.message));
+  }
+  // A success reply that is not JSON means something other than the API answered.
+  if (response.status !== 204 && data === null) {
+    throw new Error(`Could not ${action}: the app is pointing at the wrong server address.`);
   }
   return data;
 }
 
 export const api = {
-  signup: (body) => request('/auth/signup', { method: 'POST', body }),
-  login: (body) => request('/auth/login', { method: 'POST', body }),
-  me: () => request('/auth/me'),
+  signup: (body) => request('sign up', '/auth/signup', { method: 'POST', body }),
+  login: (body) => request('log in', '/auth/login', { method: 'POST', body }),
+  me: () => request('restore your session', '/auth/me'),
 
-  getFeed: (params, signal) => request(`/posts?${new URLSearchParams(params)}`, { signal }),
-  createPost: (formData) => request('/posts', { method: 'POST', body: formData }),
-  deletePost: (id) => request(`/posts/${id}`, { method: 'DELETE' }),
+  getFeed: (params, signal) => request('load posts', `/posts?${new URLSearchParams(params)}`, { signal }),
+  createPost: (formData) => request('publish your post', '/posts', { method: 'POST', body: formData }),
+  deletePost: (id) => request('delete the post', `/posts/${id}`, { method: 'DELETE' }),
 
-  setLike: (id, liked) => request(`/posts/${id}/like`, { method: liked ? 'PUT' : 'DELETE' }),
-  getLikes: (id) => request(`/posts/${id}/likes`),
-  getComments: (id, before) => request(`/posts/${id}/comments${before ? `?before=${before}` : ''}`),
-  addComment: (id, text) => request(`/posts/${id}/comments`, { method: 'POST', body: { text } }),
+  setLike: (id, liked) => request('update your like', `/posts/${id}/like`, { method: liked ? 'PUT' : 'DELETE' }),
+  getLikes: (id) => request('load likes', `/posts/${id}/likes`),
+  getComments: (id, before) => request('load comments', `/posts/${id}/comments${before ? `?before=${before}` : ''}`),
+  addComment: (id, text) => request('add your comment', `/posts/${id}/comments`, { method: 'POST', body: { text } }),
 
-  setFollow: (userId, follow) => request(`/users/${userId}/follow`, { method: follow ? 'PUT' : 'DELETE' }),
+  setFollow: (userId, follow) => request('update follow', `/users/${userId}/follow`, { method: follow ? 'PUT' : 'DELETE' }),
 };
